@@ -83,7 +83,7 @@
             "http"
           ],
           "default": "http",
-          "description": "MCP server transport mode: 'stdio' for process communication, 'http' for HTTP/SSE (recommended for external clients)"
+          "description": "MCP server transport mode: 'stdio' for process communication, 'http' for Streamable HTTP (recommended for external clients)"
         },
         "wctools.mcp.port": {
           "type": "number",

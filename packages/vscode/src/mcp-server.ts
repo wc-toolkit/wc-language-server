@@ -1,6 +1,6 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
   CallToolRequestSchema,
   GetPromptRequestSchema,
@@ -24,7 +24,7 @@ const log = (message: string) => {
 };
 
 export interface MCPServerOptions {
-  /** Transport mode: 'stdio' for process communication, 'http' for HTTP/SSE */
+  /** Transport mode: 'stdio' for process communication, 'http' for Streamable HTTP */
   transport?: "stdio" | "http";
   /** Port to listen on when using HTTP transport */
   port?: number;
@@ -37,12 +37,10 @@ export interface MCPServerOptions {
  * This server runs within the VS Code extension and does not reach out to external sources
  */
 export class WebComponentMCPServer {
-  private server: Server;
+  private stdioServer?: Server;
   private componentDocs: Record<string, string> = {};
   private options: MCPServerOptions;
   private httpServer?: http.Server;
-  private keepAliveIntervals: Map<http.ServerResponse, NodeJS.Timeout> =
-    new Map();
 
   constructor(options: MCPServerOptions = {}) {
     this.options = {
@@ -50,8 +48,21 @@ export class WebComponentMCPServer {
       port: options.port || 3000,
       host: options.host || "localhost",
     };
+  }
 
-    this.server = new Server(
+  /**
+   * Set the component documentation from the language server
+   */
+  public setComponentDocs(docs: Record<string, string>): void {
+    this.componentDocs = docs;
+  }
+
+  /**
+   * Creates an MCP server instance. A `Server` can only be connected to one
+   * transport at a time, so HTTP mode creates one per request.
+   */
+  private createServer(): Server {
+    const server = new Server(
       {
         name: "web-components-mcp-server",
         version: "1.0.0",
@@ -65,19 +76,13 @@ export class WebComponentMCPServer {
       },
     );
 
-    this.setupHandlers();
+    this.setupHandlers(server);
+    return server;
   }
 
-  /**
-   * Set the component documentation from the language server
-   */
-  public setComponentDocs(docs: Record<string, string>): void {
-    this.componentDocs = docs;
-  }
-
-  private setupHandlers(): void {
+  private setupHandlers(server: Server): void {
     // List available prompts
-    this.server.setRequestHandler(ListPromptsRequestSchema, async () => ({
+    server.setRequestHandler(ListPromptsRequestSchema, async () => ({
       prompts: [
         {
           name: "component-docs",
@@ -101,7 +106,7 @@ export class WebComponentMCPServer {
     }));
 
     // Handle prompt requests
-    this.server.setRequestHandler(
+    server.setRequestHandler(
       GetPromptRequestSchema,
       async (request: GetPromptRequest) => {
         const { name, arguments: args } = request.params;
@@ -156,7 +161,7 @@ export class WebComponentMCPServer {
     );
 
     // List available tools (simplified set with query tool)
-    this.server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({
       tools: [
         {
           name: "wctools-docs",
@@ -188,7 +193,7 @@ export class WebComponentMCPServer {
     }));
 
     // Handle tool calls
-    this.server.setRequestHandler(
+    server.setRequestHandler(
       CallToolRequestSchema,
       async (request: CallToolRequest) => {
         const { arguments: args } = request.params;
@@ -248,7 +253,7 @@ export class WebComponentMCPServer {
     );
 
     // List available resources
-    this.server.setRequestHandler(ListResourcesRequestSchema, async () => {
+    server.setRequestHandler(ListResourcesRequestSchema, async () => {
       const components = this.componentDocs;
       const resources = [];
 
@@ -267,7 +272,7 @@ export class WebComponentMCPServer {
     });
 
     // Read resource content
-    this.server.setRequestHandler(
+    server.setRequestHandler(
       ReadResourceRequestSchema,
       async (request: ReadResourceRequest) => {
         const uri = request.params.uri;
@@ -308,7 +313,8 @@ export class WebComponentMCPServer {
    */
   private async startStdioServer(): Promise<void> {
     const transport = new StdioServerTransport();
-    await this.server.connect(transport);
+    this.stdioServer = this.createServer();
+    await this.stdioServer.connect(transport);
     log("MCP server started with stdio transport");
   }
 
@@ -318,7 +324,10 @@ export class WebComponentMCPServer {
   private setCorsHeaders(res: http.ServerResponse): void {
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+    res.setHeader(
+      "Access-Control-Allow-Headers",
+      "Content-Type, Accept, Mcp-Protocol-Version",
+    );
   }
 
   /**
@@ -343,76 +352,58 @@ export class WebComponentMCPServer {
   }
 
   /**
-   * Handles the /sse endpoint for Server-Sent Events
+   * Checks that a browser request comes from a local page. The MCP spec requires
+   * validating `Origin` to prevent DNS rebinding attacks. Non-browser clients
+   * don't send the header.
    */
-  private async handleSseConnection(res: http.ServerResponse): Promise<void> {
-    log("SSE connection established");
+  private isAllowedOrigin(origin: string | undefined): boolean {
+    if (!origin) {
+      return true;
+    }
 
-    // Set SSE headers
-    res.writeHead(200, {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
-      Connection: "keep-alive",
-    });
-
-    // Send keep-alive comments every 15 seconds to prevent timeout
-    const keepAliveInterval = setInterval(() => {
-      if (!res.writableEnded) {
-        res.write(": keep-alive\n\n");
-      } else {
-        clearInterval(keepAliveInterval);
-        this.keepAliveIntervals.delete(res);
-      }
-    }, 15000);
-
-    this.keepAliveIntervals.set(res, keepAliveInterval);
-
-    // Clean up when connection closes
-    res.on("close", () => {
-      log("SSE connection closed");
-      const interval = this.keepAliveIntervals.get(res);
-      if (interval) {
-        clearInterval(interval);
-        this.keepAliveIntervals.delete(res);
-      }
-    });
-
-    const transport = new SSEServerTransport("/message", res);
-    await this.server.connect(transport);
+    try {
+      const { hostname } = new URL(origin);
+      return ["localhost", "127.0.0.1", "[::1]", this.options.host].includes(
+        hostname,
+      );
+    } catch {
+      return false;
+    }
   }
 
   /**
-   * Handles the /message endpoint for receiving client messages
+   * Handles the /mcp endpoint using the stateless Streamable HTTP transport
    */
-  private handleMessageRequest(
+  private async handleMcpRequest(
     req: http.IncomingMessage,
     res: http.ServerResponse,
-  ): void {
-    let body = "";
+  ): Promise<void> {
+    if (!this.isAllowedOrigin(req.headers.origin)) {
+      res.writeHead(403, { "Content-Type": "text/plain" });
+      res.end("Forbidden");
+      return;
+    }
 
-    req.on("data", (chunk) => {
-      body += chunk.toString();
+    // There are no sessions or server-initiated messages, so GET and DELETE
+    // are not supported
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "POST", "Content-Type": "text/plain" });
+      res.end("Method Not Allowed");
+      return;
+    }
+
+    const server = this.createServer();
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: true,
     });
 
-    req.on("end", async () => {
-      try {
-        // Parse and handle the JSON-RPC message
-        const message = JSON.parse(body);
-        log(`Received message: ${JSON.stringify(message)}`);
-
-        // The transport handles the actual message processing
-        res.writeHead(202, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ accepted: true }));
-      } catch (error) {
-        log(`Error processing message: ${error}`);
-        res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(
-          JSON.stringify({
-            error: error instanceof Error ? error.message : "Invalid JSON",
-          }),
-        );
-      }
+    res.on("close", () => {
+      void server.close();
     });
+
+    await server.connect(transport);
+    await transport.handleRequest(req, res);
   }
 
   /**
@@ -443,31 +434,28 @@ export class WebComponentMCPServer {
     // Route to appropriate handler
     if (url.pathname === "/health" && req.method === "GET") {
       this.handleHealthCheck(res);
-    } else if (url.pathname === "/sse" && req.method === "GET") {
-      // SSE connections should not timeout
-      req.socket.setTimeout(0);
-      await this.handleSseConnection(res);
-    } else if (url.pathname === "/message" && req.method === "POST") {
-      this.handleMessageRequest(req, res);
+    } else if (url.pathname === "/mcp") {
+      await this.handleMcpRequest(req, res);
     } else {
       this.handleNotFound(res);
     }
   }
 
   /**
-   * Starts the MCP server with HTTP/SSE transport using Node.js built-in http module
+   * Starts the MCP server with Streamable HTTP transport using Node.js built-in http module
    */
   private async startHttpServer(): Promise<void> {
     this.httpServer = http.createServer((req, res) => {
       this.routeRequest(req, res).catch((error) => {
         log(`Error handling request: ${error}`);
-        res.writeHead(500, { "Content-Type": "text/plain" });
+        if (!res.headersSent) {
+          res.writeHead(500, { "Content-Type": "text/plain" });
+        }
         res.end("Internal Server Error");
       });
     });
 
-    // Set longer timeout for SSE connections (0 = no timeout)
-    this.httpServer.setTimeout(0);
+    // Let clients reuse idle connections (0 = no timeout)
     this.httpServer.keepAliveTimeout = 0;
 
     return new Promise<void>((resolve, reject) => {
@@ -498,10 +486,10 @@ export class WebComponentMCPServer {
         });
 
         log(
-          `MCP server started with HTTP/SSE transport on http://${this.options.host}:${this.options.port}`,
+          `MCP server started with Streamable HTTP transport on http://${this.options.host}:${this.options.port}`,
         );
         log(
-          `Connect using: http://${this.options.host}:${this.options.port}/sse`,
+          `Connect using: http://${this.options.host}:${this.options.port}/mcp`,
         );
         resolve();
       });
@@ -512,15 +500,6 @@ export class WebComponentMCPServer {
    * Closes the MCP server
    */
   public async close(): Promise<void> {
-    // Clear all keep-alive intervals
-    for (const [res, interval] of this.keepAliveIntervals.entries()) {
-      clearInterval(interval);
-      if (!res.writableEnded) {
-        res.end();
-      }
-    }
-    this.keepAliveIntervals.clear();
-
     if (this.httpServer) {
       await new Promise<void>((resolve, reject) => {
         const timeout = setTimeout(() => {
@@ -544,7 +523,7 @@ export class WebComponentMCPServer {
       });
       this.httpServer = undefined;
     }
-    await this.server.close();
+    await this.stdioServer?.close();
     log("MCP server closed");
   }
 }
