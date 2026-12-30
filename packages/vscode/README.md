@@ -159,7 +159,8 @@ To connect Claude Desktop to the MCP server:
 {
   "mcpServers": {
     "wctools": {
-      "url": "http://localhost:3000/sse"
+      "type": "http",
+      "url": "http://localhost:3000/mcp"
     }
   }
 }
@@ -179,8 +180,7 @@ Editor: *uses wctools MCP server* "Based on your project's components..."
 When running in HTTP mode, the server exposes:
 
 - `http://localhost:3000/health` - Health check endpoint
-- `http://localhost:3000/sse` - Server-Sent Events endpoint for MCP clients
-- `http://localhost:3000/message` - Message handling endpoint
+- `http://localhost:3000/mcp` - MCP endpoint (Streamable HTTP)
 
 #### Checking MCP Server Status
 
